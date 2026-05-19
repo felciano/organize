@@ -34,7 +34,7 @@ def clean(inp: str) -> str:
     return _remove_nls(_compress_chars(inp))
 
 
-def extract_txt(path: Path) -> str:
+def extract_txt(path: Path, keep_layout: bool = True) -> str:
     return path.read_text(encoding="utf-8")
 
 
@@ -72,14 +72,14 @@ def extract_pdf(path: Path, keep_layout: bool = True) -> str:
     return _extract_with_pdfminer(path=path)
 
 
-def extract_docx(path: Path) -> str:
+def extract_docx(path: Path, keep_layout: bool = True) -> str:
     import docx2txt  # type: ignore
 
     result = docx2txt.process(path)
     return clean(result)
 
 
-EXTRACTORS: Dict[str, Callable[[Path], str]] = {
+EXTRACTORS: Dict[str, Callable[[Path, bool], str]] = {
     ".md": extract_txt,
     ".txt": extract_txt,
     ".log": extract_txt,
@@ -88,9 +88,9 @@ EXTRACTORS: Dict[str, Callable[[Path], str]] = {
 }
 
 
-def textract(path: Path) -> str:
+def textract(path: Path, keep_layout: bool = True) -> str:
     extractor = EXTRACTORS[path.suffix.lower()]
-    return extractor(path)
+    return extractor(path, keep_layout=keep_layout)
 
 
 @dataclass(config=ConfigDict(coerce_numbers_to_str=True, extra="forbid"))
@@ -104,6 +104,13 @@ class FileContent:
 
     Attributes:
         expr (str): The regular expression to be matched.
+        keep_layout (bool): Whether to preserve the visual layout when extracting
+            text from PDFs. Defaults to `True`, which uses `pdftotext -layout` so
+            multi-column documents keep their column structure. Set to `False`
+            for flow-ordered extraction (`pdftotext` without `-layout`, matching
+            the `pdfminer` fallback), which is friendlier to regexes authored
+            against the natural reading order of the document. Ignored for
+            non-PDF formats.
 
     Any named groups (`(?P<groupname>.*)`) in your regular expression will
     be returned like this:
@@ -121,6 +128,7 @@ class FileContent:
     """
 
     expr: str = r"(?P<all>.*)"
+    keep_layout: bool = True
 
     filter_config: ClassVar[FilterConfig] = FilterConfig(
         name="filecontent",
@@ -133,7 +141,7 @@ class FileContent:
 
     def matches(self, path: Path) -> Union[re.Match, None]:
         try:
-            content = textract(path)
+            content = textract(path, keep_layout=self.keep_layout)
             match = self._expr.search(content)
             return match
         except Exception:

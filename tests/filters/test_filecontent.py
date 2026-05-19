@@ -1,6 +1,10 @@
+from pathlib import Path
+
 from conftest import make_files, read_files
 
 from organize import Config
+from organize.filters import filecontent as filecontent_mod
+from organize.filters.filecontent import FileContent
 
 
 def test_filecontent(fs):
@@ -31,3 +35,55 @@ def test_filecontent(fs):
         "MegaCorp_Invoice_12345.txt": "Lorem MegaCorp Ltd. ipsum\nInvoice 12345\nMore text\nID: 98765",
         "Test2.txt": "Tests",
     }
+
+
+def test_filecontent_defaults_to_keep_layout():
+    """The dataclass default preserves the historical pdftotext -layout behaviour."""
+    assert FileContent().keep_layout is True
+
+
+def test_filecontent_accepts_keep_layout_false():
+    """The new option is wired through to the dataclass field."""
+    assert FileContent(expr=".*", keep_layout=False).keep_layout is False
+
+
+def test_filecontent_passes_keep_layout_to_pdftotext(tmp_path, monkeypatch):
+    """When keep_layout=False, the pdftotext extractor must be called without -layout."""
+    pdf = tmp_path / "x.pdf"
+    pdf.write_bytes(b"%PDF-1.4\nstub\n%%EOF")
+
+    calls = []
+
+    def fake_extract(path: Path, keep_layout: bool) -> str:
+        calls.append((path, keep_layout))
+        return "Hello world"
+
+    monkeypatch.setattr(filecontent_mod, "_pdftotext_available", lambda: True)
+    monkeypatch.setattr(filecontent_mod, "_extract_with_pdftotext", fake_extract)
+
+    layout = FileContent(expr=r"(?P<g>Hello)")
+    assert layout.matches(pdf) is not None
+    flow = FileContent(expr=r"(?P<g>Hello)", keep_layout=False)
+    assert flow.matches(pdf) is not None
+
+    assert calls == [(pdf, True), (pdf, False)]
+
+
+def test_pdftotext_extractor_omits_layout_flag_when_false(tmp_path, monkeypatch):
+    """Direct check on the args passed to the pdftotext binary."""
+    pdf = tmp_path / "x.pdf"
+    pdf.write_bytes(b"%PDF-1.4\nstub\n%%EOF")
+
+    captured = []
+
+    def fake_check_output(cmd, **kwargs):
+        captured.append(cmd)
+        return ""
+
+    monkeypatch.setattr(filecontent_mod.subprocess, "check_output", fake_check_output)
+
+    filecontent_mod._extract_with_pdftotext(pdf, keep_layout=True)
+    filecontent_mod._extract_with_pdftotext(pdf, keep_layout=False)
+
+    assert captured[0] == ("pdftotext", "-layout", str(pdf), "-")
+    assert captured[1] == ("pdftotext", str(pdf), "-")
