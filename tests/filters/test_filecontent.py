@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pytest
 from conftest import make_files, read_files
 
 from organize import Config
@@ -87,3 +88,76 @@ def test_pdftotext_extractor_omits_layout_flag_when_false(tmp_path, monkeypatch)
 
     assert captured[0] == ("pdftotext", "-layout", str(pdf), "-")
     assert captured[1] == ("pdftotext", str(pdf), "-")
+
+
+# ---------------------------------------------------------------------------
+# pdf_extractor option — explicit backend selection
+# ---------------------------------------------------------------------------
+
+
+def test_filecontent_pdf_extractor_defaults_to_auto():
+    assert FileContent().pdf_extractor == "auto"
+
+
+def test_pdf_extractor_pdfminer_bypasses_pdftotext(tmp_path, monkeypatch):
+    """Setting `pdf_extractor: pdfminer` must skip pdftotext entirely,
+    even when the binary is available."""
+    pdf = tmp_path / "x.pdf"
+    pdf.write_bytes(b"%PDF-1.4\nstub\n%%EOF")
+
+    calls = {"pdftotext": 0, "pdfminer": 0}
+
+    def fake_pdftotext(path, keep_layout):
+        calls["pdftotext"] += 1
+        return "from pdftotext"
+
+    def fake_pdfminer(path):
+        calls["pdfminer"] += 1
+        return "from pdfminer"
+
+    monkeypatch.setattr(filecontent_mod, "_pdftotext_available", lambda: True)
+    monkeypatch.setattr(filecontent_mod, "_extract_with_pdftotext", fake_pdftotext)
+    monkeypatch.setattr(filecontent_mod, "_extract_with_pdfminer", fake_pdfminer)
+
+    fc = FileContent(expr=r"(?P<g>from\s+\w+)", pdf_extractor="pdfminer")
+    match = fc.matches(pdf)
+    assert match is not None
+    assert match.group("g") == "from pdfminer"
+    assert calls == {"pdftotext": 0, "pdfminer": 1}
+
+
+def test_pdf_extractor_pdftotext_bypasses_auto_fallback(tmp_path, monkeypatch):
+    """Setting `pdf_extractor: pdftotext` must always use pdftotext, even
+    if the auto-detector would have picked pdfminer. (Lets users surface
+    a clear error when pdftotext is missing rather than silently
+    switching backends.)"""
+    pdf = tmp_path / "x.pdf"
+    pdf.write_bytes(b"%PDF-1.4\nstub\n%%EOF")
+
+    calls = {"pdftotext": 0, "pdfminer": 0}
+
+    def fake_pdftotext(path, keep_layout):
+        calls["pdftotext"] += 1
+        return "from pdftotext"
+
+    def fake_pdfminer(path):
+        calls["pdfminer"] += 1
+        return "from pdfminer"
+
+    # Even if auto-detection says "no pdftotext available", explicit
+    # selection must still call it.
+    monkeypatch.setattr(filecontent_mod, "_pdftotext_available", lambda: False)
+    monkeypatch.setattr(filecontent_mod, "_extract_with_pdftotext", fake_pdftotext)
+    monkeypatch.setattr(filecontent_mod, "_extract_with_pdfminer", fake_pdfminer)
+
+    fc = FileContent(expr=r"(?P<g>from\s+\w+)", pdf_extractor="pdftotext")
+    fc.matches(pdf)
+    assert calls == {"pdftotext": 1, "pdfminer": 0}
+
+
+def test_pdf_extractor_rejects_unknown_value():
+    """The Literal type guard should reject typos like 'pdf-miner'."""
+    import pydantic
+
+    with pytest.raises(pydantic.ValidationError):
+        FileContent(pdf_extractor="pdf-miner")  # type: ignore[arg-type]

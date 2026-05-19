@@ -2,7 +2,7 @@ import re
 import subprocess
 from functools import lru_cache
 from pathlib import Path
-from typing import Callable, ClassVar, Dict, Union
+from typing import Callable, ClassVar, Dict, Literal, Union
 
 from pydantic.config import ConfigDict
 from pydantic.dataclasses import dataclass
@@ -12,6 +12,9 @@ from organize.logger import logger
 from organize.output import Output
 from organize.resource import Resource
 from organize.utils import has_executable
+
+
+PdfExtractor = Literal["auto", "pdftotext", "pdfminer"]
 
 
 def _compress_chars(inp: str) -> str:
@@ -34,7 +37,11 @@ def clean(inp: str) -> str:
     return _remove_nls(_compress_chars(inp))
 
 
-def extract_txt(path: Path, keep_layout: bool = True) -> str:
+def extract_txt(
+    path: Path,
+    keep_layout: bool = True,
+    pdf_extractor: "PdfExtractor" = "auto",
+) -> str:
     return path.read_text(encoding="utf-8")
 
 
@@ -66,20 +73,45 @@ def _extract_with_pdfminer(path: Path) -> str:
     return clean(high_level.extract_text(path))
 
 
-def extract_pdf(path: Path, keep_layout: bool = True) -> str:
+def extract_pdf(
+    path: Path,
+    keep_layout: bool = True,
+    pdf_extractor: PdfExtractor = "auto",
+) -> str:
+    """Extract text from a PDF.
+
+    `pdf_extractor` selects the backend:
+      - `"auto"` (default): use `pdftotext` when available, else `pdfminer`.
+        Preserves the historical behaviour.
+      - `"pdftotext"`: force `pdftotext`. Honours `keep_layout`.
+      - `"pdfminer"`: force `pdfminer`. `keep_layout` has no effect.
+
+    Useful when rules are authored against the reading-order text that
+    `pdfminer` produces — `pdftotext` (with or without `-layout`) reorders
+    multi-line content differently and may break those regexes.
+    """
+    if pdf_extractor == "pdfminer":
+        return _extract_with_pdfminer(path=path)
+    if pdf_extractor == "pdftotext":
+        return _extract_with_pdftotext(path=path, keep_layout=keep_layout)
+    # auto
     if _pdftotext_available():
         return _extract_with_pdftotext(path=path, keep_layout=keep_layout)
     return _extract_with_pdfminer(path=path)
 
 
-def extract_docx(path: Path, keep_layout: bool = True) -> str:
+def extract_docx(
+    path: Path,
+    keep_layout: bool = True,
+    pdf_extractor: PdfExtractor = "auto",
+) -> str:
     import docx2txt  # type: ignore
 
     result = docx2txt.process(path)
     return clean(result)
 
 
-EXTRACTORS: Dict[str, Callable[[Path, bool], str]] = {
+EXTRACTORS: Dict[str, Callable[..., str]] = {
     ".md": extract_txt,
     ".txt": extract_txt,
     ".log": extract_txt,
@@ -88,9 +120,13 @@ EXTRACTORS: Dict[str, Callable[[Path, bool], str]] = {
 }
 
 
-def textract(path: Path, keep_layout: bool = True) -> str:
+def textract(
+    path: Path,
+    keep_layout: bool = True,
+    pdf_extractor: PdfExtractor = "auto",
+) -> str:
     extractor = EXTRACTORS[path.suffix.lower()]
-    return extractor(path, keep_layout=keep_layout)
+    return extractor(path, keep_layout=keep_layout, pdf_extractor=pdf_extractor)
 
 
 @dataclass(config=ConfigDict(coerce_numbers_to_str=True, extra="forbid"))
@@ -105,12 +141,17 @@ class FileContent:
     Attributes:
         expr (str): The regular expression to be matched.
         keep_layout (bool): Whether to preserve the visual layout when extracting
-            text from PDFs. Defaults to `True`, which uses `pdftotext -layout` so
-            multi-column documents keep their column structure. Set to `False`
-            for flow-ordered extraction (`pdftotext` without `-layout`, matching
-            the `pdfminer` fallback), which is friendlier to regexes authored
-            against the natural reading order of the document. Ignored for
-            non-PDF formats.
+            text from PDFs via `pdftotext`. Defaults to `True`, which uses
+            `pdftotext -layout` so multi-column documents keep their column
+            structure. Set to `False` for `pdftotext`'s flow-ordered output.
+            Ignored for non-PDF formats and when `pdf_extractor="pdfminer"`.
+        pdf_extractor (str): Which PDF text extractor to use. One of
+            `"auto"` (default — use `pdftotext` if available, else
+            `pdfminer`), `"pdftotext"` (force `pdftotext`, requires poppler),
+            or `"pdfminer"` (force the pure-Python `pdfminer` library).
+            `pdfminer` produces reading-order text that is friendlier to
+            regexes authored against the document's natural flow.
+            Ignored for non-PDF formats.
 
     Any named groups (`(?P<groupname>.*)`) in your regular expression will
     be returned like this:
@@ -129,6 +170,7 @@ class FileContent:
 
     expr: str = r"(?P<all>.*)"
     keep_layout: bool = True
+    pdf_extractor: PdfExtractor = "auto"
 
     filter_config: ClassVar[FilterConfig] = FilterConfig(
         name="filecontent",
@@ -141,7 +183,11 @@ class FileContent:
 
     def matches(self, path: Path) -> Union[re.Match, None]:
         try:
-            content = textract(path, keep_layout=self.keep_layout)
+            content = textract(
+                path,
+                keep_layout=self.keep_layout,
+                pdf_extractor=self.pdf_extractor,
+            )
             match = self._expr.search(content)
             return match
         except Exception:
