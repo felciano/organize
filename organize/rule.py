@@ -117,7 +117,7 @@ class Rule(BaseModel):
     actions: List[Action] = Field(..., min_length=1)
 
     model_config = ConfigDict(
-        extra="forbid",
+        extra="ignore",
         arbitrary_types_allowed=True,
     )
 
