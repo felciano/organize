@@ -161,3 +161,105 @@ def test_pdf_extractor_rejects_unknown_value():
 
     with pytest.raises(pydantic.ValidationError):
         FileContent(pdf_extractor="pdf-miner")  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# Extraction caching
+# ---------------------------------------------------------------------------
+
+
+def test_textract_caches_repeated_extraction(tmp_path, monkeypatch):
+    """The same (file, options) is extracted once; repeats hit the cache.
+
+    With many rules, a single PDF is otherwise re-extracted once per
+    `filecontent` filter evaluation.
+    """
+    pdf = tmp_path / "x.pdf"
+    pdf.write_bytes(b"%PDF-1.4\nstub\n%%EOF")
+
+    calls = {"pdfminer": 0}
+
+    def fake_pdfminer(path):
+        calls["pdfminer"] += 1
+        return "from pdfminer"
+
+    monkeypatch.setattr(filecontent_mod, "_extract_with_pdfminer", fake_pdfminer)
+    filecontent_mod._cached_textract.cache_clear()
+
+    a = filecontent_mod.textract(pdf, pdf_extractor="pdfminer")
+    b = filecontent_mod.textract(pdf, pdf_extractor="pdfminer")
+
+    assert a == b == "from pdfminer"
+    assert calls["pdfminer"] == 1  # second call served from cache
+
+
+def test_textract_reextracts_after_mtime_change(tmp_path, monkeypatch):
+    """A file modified mid-run (new mtime) must not be served stale."""
+    import os
+
+    pdf = tmp_path / "x.pdf"
+    pdf.write_bytes(b"%PDF-1.4\nstub\n%%EOF")
+
+    calls = {"pdfminer": 0}
+
+    def fake_pdfminer(path):
+        calls["pdfminer"] += 1
+        return f"content-{calls['pdfminer']}"
+
+    monkeypatch.setattr(filecontent_mod, "_extract_with_pdfminer", fake_pdfminer)
+    filecontent_mod._cached_textract.cache_clear()
+
+    first = filecontent_mod.textract(pdf, pdf_extractor="pdfminer")
+    os.utime(pdf, ns=(5_000_000_000, 5_000_000_000))  # bump mtime
+    second = filecontent_mod.textract(pdf, pdf_extractor="pdfminer")
+
+    assert calls["pdfminer"] == 2  # mtime change forced a re-extract
+    assert first != second
+
+
+def test_textract_cache_keys_on_extractor_options(tmp_path, monkeypatch):
+    """Different pdf_extractor / keep_layout must not collide in the cache."""
+    pdf = tmp_path / "x.pdf"
+    pdf.write_bytes(b"%PDF-1.4\nstub\n%%EOF")
+
+    calls = {"pdftotext": 0, "pdfminer": 0}
+    monkeypatch.setattr(filecontent_mod, "_pdftotext_available", lambda: True)
+    monkeypatch.setattr(
+        filecontent_mod,
+        "_extract_with_pdftotext",
+        lambda path, keep_layout: calls.__setitem__("pdftotext", calls["pdftotext"] + 1)
+        or "tt",
+    )
+    monkeypatch.setattr(
+        filecontent_mod,
+        "_extract_with_pdfminer",
+        lambda path: calls.__setitem__("pdfminer", calls["pdfminer"] + 1) or "mn",
+    )
+    filecontent_mod._cached_textract.cache_clear()
+
+    assert filecontent_mod.textract(pdf, pdf_extractor="pdfminer") == "mn"
+    assert filecontent_mod.textract(pdf, pdf_extractor="pdftotext") == "tt"
+    # distinct keys -> both backends ran exactly once, no cross-contamination
+    assert calls == {"pdftotext": 1, "pdfminer": 1}
+
+
+def test_filecontent_extracts_once_across_multiple_filters(tmp_path, monkeypatch):
+    """Two filecontent filters over the same PDF extract it once, not twice."""
+    pdf = tmp_path / "x.pdf"
+    pdf.write_bytes(b"%PDF-1.4\nstub\n%%EOF")
+
+    calls = {"n": 0}
+
+    def fake_pdfminer(path):
+        calls["n"] += 1
+        return "Invoice 123 from MegaCorp"
+
+    monkeypatch.setattr(filecontent_mod, "_extract_with_pdfminer", fake_pdfminer)
+    filecontent_mod._cached_textract.cache_clear()
+
+    fc1 = FileContent(expr=r"Invoice\s+(?P<num>\d+)", pdf_extractor="pdfminer")
+    fc2 = FileContent(expr=r"from\s+(?P<vendor>\w+)", pdf_extractor="pdfminer")
+    assert fc1.matches(pdf) is not None
+    assert fc2.matches(pdf) is not None
+
+    assert calls["n"] == 1  # both filters shared one extraction

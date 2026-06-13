@@ -120,13 +120,45 @@ EXTRACTORS: Dict[str, Callable[..., str]] = {
 }
 
 
+@lru_cache(maxsize=4096)
+def _cached_textract(
+    path: Path,
+    mtime: int,
+    keep_layout: bool,
+    pdf_extractor: PdfExtractor,
+) -> str:
+    """Backend text extraction, memoized on (path, mtime, options).
+
+    `mtime` participates in the cache key so a file modified during a run is
+    re-extracted rather than served stale. The cache is process-local, so it
+    lives only for the duration of a single `organize` invocation — a fresh
+    run starts empty. `maxsize` bounds memory for very large trees while still
+    collapsing the common case (one file referenced by many rules) to a single
+    extraction.
+    """
+    extractor = EXTRACTORS[path.suffix.lower()]
+    return extractor(path, keep_layout=keep_layout, pdf_extractor=pdf_extractor)
+
+
 def textract(
     path: Path,
     keep_layout: bool = True,
     pdf_extractor: PdfExtractor = "auto",
 ) -> str:
-    extractor = EXTRACTORS[path.suffix.lower()]
-    return extractor(path, keep_layout=keep_layout, pdf_extractor=pdf_extractor)
+    """Extract text from a file, caching the result for the process lifetime.
+
+    `FileContent.matches()` calls this once per filter evaluation, so without
+    caching a document is re-extracted once for every `filecontent` filter
+    across every rule. Caching by (path, mtime, keep_layout, pdf_extractor)
+    collapses that to a single extraction per (file, options) pair per run.
+    """
+    try:
+        mtime = path.stat().st_mtime_ns
+    except OSError:
+        # Missing/unreadable: don't cache; let the extractor raise as before.
+        extractor = EXTRACTORS[path.suffix.lower()]
+        return extractor(path, keep_layout=keep_layout, pdf_extractor=pdf_extractor)
+    return _cached_textract(path, mtime, keep_layout, pdf_extractor)
 
 
 @dataclass(config=ConfigDict(coerce_numbers_to_str=True, extra="forbid"))
